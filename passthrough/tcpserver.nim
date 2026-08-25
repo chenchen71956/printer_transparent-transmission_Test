@@ -1,5 +1,5 @@
 ## TCP RAW 监听与透传
-import std/[strformat, net, atomics, terminal, locks, threads]
+import std/[strformat, strutils, net, atomics, terminal, locks, typedthreads]
 import ./[constants, logging, rawprint, types]
 
 var
@@ -18,7 +18,33 @@ proc unregisterListenSocket(s: net.Socket) =
         gListenSockets.delete(i)
         break
 
-proc handleClient(client: net.Socket; printerName: string; jobNo: int) =
+proc guessPayloadFormat(data: seq[byte]): string =
+  if data.len == 0:
+    return "空"
+  if data.len >= 4 and data[0] == 0x1B'u8 and data[1] == 0x25'u8 and
+     data[2] == 0x2D'u8 and data[3] == 0x31'u8:
+    return "PCL/PJL (ESC%-1)"
+  if data.len >= 2 and data[0] == 0x1B'u8 and data[1] == 0x40'u8:
+    return "ESC/POS (ESC @)"
+  if data.len >= 2 and data[0] == 0x25'u8 and data[1] == 0x21'u8:
+    return "PostScript (%!)"
+  if data.len >= 2 and data[0] == 0x5E'u8 and data[1] == 0x58'u8:
+    return "ZPL (^X)"
+  if data.len >= 4 and data[0] == 0x50'u8 and data[1] == 0x4B'u8:
+    return "ZIP/PDF 类 (PK..)"
+  "未知（请核对是否为理光支持的 PCL6/PostScript）"
+
+proc payloadHexPreview(data: seq[byte]; maxBytes = 16): string =
+  let n = min(data.len, maxBytes)
+  var parts: seq[string]
+  for i in 0 ..< n:
+    parts.add toHex(int(data[i]), 2)
+  result = parts.join(" ")
+  if data.len > n:
+    result &= " ..."
+
+proc handleClient(client: net.Socket; route: PrinterRoute; jobNo: int) =
+  let printerName = route.printer
   defer: client.close()
   var peer = "unknown"
   try: peer = client.getPeerAddr()[0]
@@ -37,12 +63,23 @@ proc handleClient(client: net.Socket; printerName: string; jobNo: int) =
     logErr &"[{printerName}] #{jobNo} 接收异常: {e.msg}"
     return
   logLine &"[{printerName}] #{jobNo} 收到 {payload.len} 字节，透传 ..."
+  logLine &"[{printerName}] #{jobNo} 数据头: {payloadHexPreview(payload)} | 推测格式: {guessPayloadFormat(payload)}"
   if payload.len == 0:
     logLine &"[{printerName}] #{jobNo} 无数据，跳过打印"
     return
-  let (ok, written, err) = sendRawToPrinter(
-    printerName, addr payload[0], payload.len, &"RawPassthrough-{jobNo}")
-  if ok: logOk &"[{printerName}] #{jobNo} 透传成功，已写入 {written} 字节"
+  logLine &"[{printerName}] #{jobNo} {analyzePrintPayload(payload)}"
+  let (finalPayload, patched) = completePjlJobIfNeeded(payload)
+  if patched:
+    logLine &"[{printerName}] #{jobNo} 已自动补全 PJL 结束标记 (+{finalPayload.len - payload.len} 字节)"
+  let (ok, written, err, detail) = sendRawToPrinter(
+    printerName, addr finalPayload[0], finalPayload.len, &"RawPassthrough-{jobNo}", route.direct)
+  if detail.len > 0:
+    logLine &"[{printerName}] #{jobNo} {detail}"
+  if ok:
+    if "TCP 直连" in detail:
+      logOk &"[{printerName}] #{jobNo} 已通过 TCP 9100 直连发送 {written} 字节"
+    else:
+      logOk &"[{printerName}] #{jobNo} 数据已提交假脱机，已写入 {written} 字节"
   else: logErr &"[{printerName}] #{jobNo} 透传失败: {err} (已写 {written} 字节)"
 
 proc requestStopServer*() =
@@ -53,7 +90,9 @@ proc requestStopServer*() =
       except CatchableError: discard
     gListenSockets.setLen(0)
 
-proc runPrintServer*(printerName: string; port: int) =
+proc runPrintServer*(route: PrinterRoute) =
+  let printerName = route.printer
+  let port = route.port
   gStopServer.store(false)
   var server = net.newSocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, buffered = false)
   server.setSockOpt(OptReuseAddr, true)
@@ -68,7 +107,8 @@ proc runPrintServer*(printerName: string; port: int) =
     unregisterListenSocket(server)
     try: server.close()
     except CatchableError: discard
-  logLine &"RAW 打印透传 | 打印机=\"{printerName}\" | 监听=0.0.0.0:{port}"
+  logLine &"RAW 打印透传 | 打印机=\"{printerName}\" | 监听=0.0.0.0:{port}" &
+    (if route.direct: " | 模式=TCP9100直连" else: " | 模式=假脱机(未出纸自动TCP回退)")
   var jobNo = 0
   while not gStopServer.load:
     try:
@@ -79,7 +119,7 @@ proc runPrintServer*(printerName: string; port: int) =
         except CatchableError: discard
         break
       inc jobNo
-      handleClient(client, printerName, jobNo)
+      handleClient(client, route, jobNo)
     except CatchableError as e:
       if gStopServer.load: break
       logErr &"[{printerName}] accept/处理异常: {e.msg}"
@@ -92,14 +132,15 @@ proc printServerBanner*(routes: seq[PrinterRoute]) =
   styledEcho styleBright, fgCyan, "========== RAW 打印透传服务 =========="
   echo &"转发路由   : {routes.len} 条"
   for i, r in routes:
-    echo &"  {i + 1}. {r.printer}  ->  0.0.0.0:{r.port}"
+    let mode = if r.direct: "TCP9100直连" else: "假脱机+自动回退"
+    echo &"  {i + 1}. {r.printer}  ->  0.0.0.0:{r.port}  ({mode})"
   echo "协议       : TCP RAW（客户端关闭连接即结束一单作业）"
   echo "按 Ctrl+C 停止服务"
   echo "======================================"
   echo ""
 
 proc runPrintServerWorker(route: PrinterRoute) {.thread.} =
-  runPrintServer(route.printer, route.port)
+  runPrintServer(route)
 
 proc runPrintServers*(routes: seq[PrinterRoute]) =
   if routes.len == 0:
@@ -110,11 +151,11 @@ proc runPrintServers*(routes: seq[PrinterRoute]) =
   defer: deinitLock(gSocketsLock)
   printServerBanner(routes)
   if routes.len == 1:
-    runPrintServer(routes[0].printer, routes[0].port)
+    runPrintServer(routes[0])
     return
-  var threads: seq[Thread[void]]
+  var threads: seq[Thread[PrinterRoute]]
   for r in routes:
-    var t: Thread[void]
+    var t: Thread[PrinterRoute]
     createThread(t, runPrintServerWorker, r)
     threads.add t
   for t in threads:

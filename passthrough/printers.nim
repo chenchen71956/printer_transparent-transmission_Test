@@ -1,7 +1,7 @@
 ## 打印机枚举、属性显示、交互选择
 import std/[strutils, strformat, terminal]
 import winim
-import ./[types, constants]
+import ./[types, constants, rawprint]
 
 proc wideToString(p: LPWSTR): string =
   if p == nil: return ""
@@ -131,6 +131,15 @@ proc printPrinterProperties*(printerName: string) =
   echo &"状态          : {statusText(info.Status)} (0x{info.Status.toHex(8)})"
   echo &"作业数        : {info.cJobs}"
   echo &"平均 PPM      : {info.AveragePPM}"
+  let passType = getPassthroughDatatypeForPrinter(printerName)
+  echo &"透传数据类型  : {passType}"
+  let tcpHost = getPrinterTcpHost(printerName)
+  if tcpHost.len > 0:
+    echo &"TCP 直连地址  : {tcpHost}:{DefaultPrinterTcpPort}"
+  else:
+    echo "TCP 直连地址  : 无法解析（请使用标准 TCP/IP 端口 IP_xxx.xxx.xxx.xxx）"
+  if passType == "XPS_PASS":
+    echo "  (V4/XPS 驱动：若 RAW 指令无输出，请改用 Generic/Text Only 或 TCP 9100 端口)"
   echo "================================"
 
 proc promptSelect*(printers: seq[PrinterSummary]): int =

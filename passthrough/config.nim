@@ -1,5 +1,5 @@
 ## 配置读写（与 exe 同目录 passthrough.ini）
-import std/[strutils, strformat, os, parseutils]
+import std/[strutils, strformat, os]
 import ./[constants, types]
 
 proc appDir*(): string =
@@ -12,15 +12,28 @@ proc logPath*(): string =
   appDir() / LogFileName
 
 proc parseRouteValue*(val: string): PrinterRoute =
-  let sep = val.rfind(':')
-  if sep < 0:
-    raise newException(ValueError, &"路由格式无效（应为 打印机名:端口）: {val}")
-  result.printer = val[0 ..< sep].strip()
+  ## 格式: 打印机名:监听端口[:direct]
+  let parts = val.split(':')
+  if parts.len < 2:
+    raise newException(ValueError, &"路由格式无效（应为 打印机名:端口[:direct]）: {val}")
+  if parts.len == 2:
+    result.printer = parts[0].strip()
+    let portStr = parts[1].strip()
+    try:
+      result.port = parseInt(portStr)
+    except ValueError:
+      raise newException(ValueError, &"路由端口无效: {val}")
+  else:
+    result.printer = parts[0 .. ^3].join(":").strip()
+    let portStr = parts[^2].strip()
+    let mode = parts[^1].strip().toLowerAscii()
+    try:
+      result.port = parseInt(portStr)
+    except ValueError:
+      raise newException(ValueError, &"路由端口无效: {val}")
+    result.direct = mode in ["direct", "tcp", "9100", "1", "true", "yes"]
   if result.printer.len == 0:
     raise newException(ValueError, &"路由缺少打印机名: {val}")
-  let portStr = val[sep + 1 .. ^1].strip()
-  if not parseInt(portStr, result.port):
-    raise newException(ValueError, &"路由端口无效: {val}")
   if result.port < 1 or result.port > 65535:
     raise newException(ValueError, &"路由端口超出范围: {result.port}")
 
@@ -28,8 +41,13 @@ proc saveConfig*(cfg: AppConfig) =
   if cfg.routes.len == 0:
     raise newException(IOError, "配置为空，无法保存")
   var lines: seq[string]
+  if cfg.defaultDirect:
+    lines.add "mode=direct"
   for r in cfg.routes:
-    lines.add &"route={r.printer}:{r.port}"
+    if r.direct:
+      lines.add &"route={r.printer}:{r.port}:direct"
+    else:
+      lines.add &"route={r.printer}:{r.port}"
   writeFile(configPath(), lines.join("\n") & "\n")
 
 proc loadConfig*(): AppConfig =
@@ -53,6 +71,8 @@ proc loadConfig*(): AppConfig =
     case key
     of "route":
       result.routes.add parseRouteValue(val)
+    of "mode":
+      result.defaultDirect = val.toLowerAscii() in ["direct", "tcp", "9100", "1", "true", "yes"]
     of "printer":
       legacyPrinter = val
     of "port":
@@ -78,3 +98,7 @@ proc loadConfig*(): AppConfig =
     if r.port in ports:
       raise newException(IOError, &"配置中存在重复端口: {r.port}")
     ports.add r.port
+
+  if result.defaultDirect:
+    for i in 0 ..< result.routes.len:
+      result.routes[i].direct = true
