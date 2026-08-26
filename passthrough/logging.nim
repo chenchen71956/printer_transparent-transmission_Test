@@ -1,19 +1,34 @@
 ## 日志（控制台 / 服务写文件）
-import std/[strformat, times, terminal]
+import std/[strformat, times, terminal, locks]
 import ./config
 
-var gServiceMode* = false
+var
+  gServiceMode* = false
+  gLogLock: Lock
+  gLogLockReady = false
+
+proc initServiceLogging*() =
+  if not gLogLockReady:
+    initLock(gLogLock)
+    gLogLockReady = true
 
 proc nowStamp*(): string =
   now().format("yyyy-MM-dd HH:mm:ss")
+
+proc writeLogLine(line: string) =
+  let f = open(logPath(), fmAppend)
+  f.writeLine(line)
+  f.close()
 
 proc logLine*(msg: string) =
   let line = &"[{nowStamp()}] {msg}"
   if gServiceMode:
     try:
-      let f = open(logPath(), fmAppend)
-      defer: f.close()
-      f.writeLine(line)
+      if gLogLockReady:
+        withLock gLogLock:
+          writeLogLine(line)
+      else:
+        writeLogLine(line)
     except CatchableError:
       discard
   else:

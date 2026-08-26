@@ -1,11 +1,16 @@
 ## TCP RAW 监听与透传
-import std/[strformat, strutils, net, atomics, terminal, locks, typedthreads]
+import std/[strformat, strutils, net, atomics, terminal, locks, nativesockets]
 import ./[constants, logging, rawprint, types]
 
 var
   gStopServer: Atomic[bool]
   gListenSockets: seq[net.Socket]
   gSocketsLock: Lock
+
+type ListenSlot = object
+  server: net.Socket
+  route: PrinterRoute
+  jobNo: int
 
 proc registerListenSocket(s: net.Socket) =
   withLock gSocketsLock:
@@ -90,40 +95,66 @@ proc requestStopServer*() =
       except CatchableError: discard
     gListenSockets.setLen(0)
 
-proc runPrintServer*(route: PrinterRoute) =
+proc logListenStart(route: PrinterRoute) =
   let printerName = route.printer
   let port = route.port
-  gStopServer.store(false)
-  var server = net.newSocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, buffered = false)
-  server.setSockOpt(OptReuseAddr, true)
-  try:
-    server.bindAddr(Port(port), "0.0.0.0")
-    server.listen()
-  except CatchableError as e:
-    logErr &"[{printerName}] 无法监听 0.0.0.0:{port} — {e.msg}"
-    return
-  registerListenSocket(server)
-  defer:
-    unregisterListenSocket(server)
-    try: server.close()
-    except CatchableError: discard
   logLine &"RAW 打印透传 | 打印机=\"{printerName}\" | 监听=0.0.0.0:{port}" &
     (if route.direct: " | 模式=TCP9100直连" else: " | 模式=假脱机(未出纸自动TCP回退)")
-  var jobNo = 0
-  while not gStopServer.load:
+
+proc openListenSocket(route: PrinterRoute): net.Socket =
+  let printerName = route.printer
+  let port = route.port
+  result = net.newSocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, buffered = false)
+  result.setSockOpt(OptReuseAddr, true)
+  try:
+    result.bindAddr(Port(port), "0.0.0.0")
+    result.listen()
+  except CatchableError as e:
+    raise newException(IOError, &"[{printerName}] 无法监听 0.0.0.0:{port} — {e.msg}")
+  registerListenSocket(result)
+  logListenStart(route)
+
+proc runPrintServersSelect(routes: seq[PrinterRoute]) =
+  ## 单线程 select 多端口监听，避免服务模式下嵌套 createThread 不稳定。
+  var slots: seq[ListenSlot]
+  for route in routes:
     try:
-      var client: net.Socket
-      server.accept(client)
-      if gStopServer.load:
-        try: client.close()
-        except CatchableError: discard
-        break
-      inc jobNo
-      handleClient(client, route, jobNo)
+      let server = openListenSocket(route)
+      slots.add ListenSlot(server: server, route: route, jobNo: 0)
     except CatchableError as e:
-      if gStopServer.load: break
-      logErr &"[{printerName}] accept/处理异常: {e.msg}"
-  logLine &"[{printerName}] 服务循环已退出"
+      logErr e.msg
+  if slots.len == 0:
+    logErr "所有路由监听均失败"
+    return
+  if slots.len < routes.len:
+    logLine &"警告: 仅 {slots.len}/{routes.len} 条路由成功监听"
+  while not gStopServer.load:
+    var fds: seq[SocketHandle]
+    for slot in slots:
+      fds.add slot.server.getFd()
+    if selectRead(fds, 500) <= 0:
+      continue
+    for idx, slot in slots.mpairs():
+      if slot.server.getFd() notin fds:
+        continue
+      try:
+        var client: net.Socket
+        slot.server.accept(client)
+        if gStopServer.load:
+          try: client.close()
+          except CatchableError: discard
+          break
+        inc slots[idx].jobNo
+        handleClient(client, slot.route, slots[idx].jobNo)
+      except CatchableError as e:
+        if gStopServer.load: break
+        logErr &"[{slot.route.printer}] accept/处理异常: {e.msg}"
+  for slot in slots:
+    unregisterListenSocket(slot.server)
+    try: slot.server.close()
+    except CatchableError: discard
+    logLine &"[{slot.route.printer}] 服务循环已退出"
+  logLine "所有转发路由已退出"
 
 proc printServerBanner*(routes: seq[PrinterRoute]) =
   if gServiceMode:
@@ -139,8 +170,28 @@ proc printServerBanner*(routes: seq[PrinterRoute]) =
   echo "======================================"
   echo ""
 
-proc runPrintServerWorker(route: PrinterRoute) {.thread.} =
-  runPrintServer(route)
+proc runPrintServer*(route: PrinterRoute) =
+  gStopServer.store(false)
+  let server = openListenSocket(route)
+  defer:
+    unregisterListenSocket(server)
+    try: server.close()
+    except CatchableError: discard
+  var jobNo = 0
+  while not gStopServer.load:
+    try:
+      var client: net.Socket
+      server.accept(client)
+      if gStopServer.load:
+        try: client.close()
+        except CatchableError: discard
+        break
+      inc jobNo
+      handleClient(client, route, jobNo)
+    except CatchableError as e:
+      if gStopServer.load: break
+      logErr &"[{route.printer}] accept/处理异常: {e.msg}"
+  logLine &"[{route.printer}] 服务循环已退出"
 
 proc runPrintServers*(routes: seq[PrinterRoute]) =
   if routes.len == 0:
@@ -152,12 +203,5 @@ proc runPrintServers*(routes: seq[PrinterRoute]) =
   printServerBanner(routes)
   if routes.len == 1:
     runPrintServer(routes[0])
-    return
-  var threads: seq[Thread[PrinterRoute]]
-  for r in routes:
-    var t: Thread[PrinterRoute]
-    createThread(t, runPrintServerWorker, r)
-    threads.add t
-  for t in threads:
-    joinThread(t)
-  logLine "所有转发路由已退出"
+  else:
+    runPrintServersSelect(routes)
