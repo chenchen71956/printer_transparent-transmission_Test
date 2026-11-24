@@ -6,6 +6,6 @@ const
   RecvBufSize* = 64 * 1024
   ServiceName* = "PrinterRawPassthrough"
   ServiceDisplayName* = "Printer RAW Passthrough"
-  ServiceDescription* = "TCP RAW 打印透传服务：监听多个端口并将数据写入对应打印机"
+  ServiceDescription* = "TCP RAW 打印透传：FHDDST→理光DDST，FHLEN1→联想图片，联想其它→RAW/PCL"
   ConfigFileName* = "passthrough.ini"
   LogFileName* = "passthrough.log"

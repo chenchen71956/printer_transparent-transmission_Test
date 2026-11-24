@@ -1,6 +1,6 @@
 ## TCP RAW 监听与透传
 import std/[strformat, strutils, net, atomics, terminal, locks, nativesockets]
-import ./[constants, logging, rawprint, types]
+import ./[constants, logging, rawprint, imageprint, types, vendor]
 
 var
   gStopServer: Atomic[bool]
@@ -26,6 +26,11 @@ proc unregisterListenSocket(s: net.Socket) =
 proc guessPayloadFormat(data: seq[byte]): string =
   if data.len == 0:
     return "空"
+  let framed = detectFrameMagic(data)
+  if framed != ipNone:
+    return protocolLabel(framed) & "（协议匹配→驱动铺满A4）"
+  if isImagePayload(data):
+    return "裸图片（走驱动铺满 A4）"
   if data.len >= 4 and data[0] == 0x1B'u8 and data[1] == 0x25'u8 and
      data[2] == 0x2D'u8 and data[3] == 0x31'u8:
     return "PCL/PJL (ESC%-1)"
@@ -37,7 +42,7 @@ proc guessPayloadFormat(data: seq[byte]): string =
     return "ZPL (^X)"
   if data.len >= 4 and data[0] == 0x50'u8 and data[1] == 0x4B'u8:
     return "ZIP/PDF 类 (PK..)"
-  "未知（请核对是否为理光支持的 PCL6/PostScript）"
+  "未知（非图片将按厂商策略处理）"
 
 proc payloadHexPreview(data: seq[byte]; maxBytes = 16): string =
   let n = min(data.len, maxBytes)
@@ -67,17 +72,49 @@ proc handleClient(client: net.Socket; route: PrinterRoute; jobNo: int) =
   except CatchableError as e:
     logErr &"[{printerName}] #{jobNo} 接收异常: {e.msg}"
     return
-  logLine &"[{printerName}] #{jobNo} 收到 {payload.len} 字节，透传 ..."
+  let vendor = detectVendor(printerName)
+  logLine &"[{printerName}] #{jobNo} 收到 {payload.len} 字节 | 厂商={vendorLabel(vendor)}"
   logLine &"[{printerName}] #{jobNo} 数据头: {payloadHexPreview(payload)} | 推测格式: {guessPayloadFormat(payload)}"
   if payload.len == 0:
     logLine &"[{printerName}] #{jobNo} 无数据，跳过打印"
     return
+
+  # 协议帧优先：FHDDST→理光DDST驱动；FHLEN1/FHIMG1/裸图→驱动铺满 A4
+  if isImagePayload(payload):
+    let framed = detectFrameMagic(payload)
+    if framed == ipRicohDdst and vendor == pvLenovo:
+      logLine &"[{printerName}] #{jobNo} 警告: 收到理光 FHDDST 帧但打印机名像联想，仍走驱动打印"
+    elif framed == ipLenovo and vendor == pvRicoh:
+      logLine &"[{printerName}] #{jobNo} 警告: 收到联想 FHLEN1 帧但打印机为理光，仍走 DDST 驱动打印"
+    elif framed == ipRicohDdst:
+      logLine &"[{printerName}] #{jobNo} 协议匹配 FHDDST → 理光 DDST 驱动"
+    elif framed == ipLenovo:
+      logLine &"[{printerName}] #{jobNo} 协议匹配 FHLEN1 → 联想图片驱动"
+    let docPrefix = if framed == ipRicohDdst: "Ddst" else: "Img"
+    let (ok, written, err, detail) = sendImageToPrinter(
+      printerName, addr payload[0], payload.len, &"{docPrefix}Passthrough-{jobNo}")
+    if detail.len > 0:
+      logLine &"[{printerName}] #{jobNo} {detail}"
+    if ok:
+      logOk &"[{printerName}] #{jobNo} 图片已提交驱动打印，{written} 字节"
+    else:
+      logErr &"[{printerName}] #{jobNo} 图片打印失败: {err}"
+    return
+
+  # 理光：非 DDST 图片协议则拒绝（不写死 PCL RAW）
+  if vendor == pvRicoh:
+    dumpUnrecognized(payload, "ricoh_non_ddst")
+    logErr &"[{printerName}] #{jobNo} 理光请发送 FHDDST 图片帧走 DDST，已拒绝非图片 RAW/PCL"
+    return
+
+  # 联想 / 未知：非图片走 RAW/PCL
   logLine &"[{printerName}] #{jobNo} {analyzePrintPayload(payload)}"
+  let useDirect = route.direct or preferDirectTcp(vendor)
   let (finalPayload, patched) = completePjlJobIfNeeded(payload)
   if patched:
     logLine &"[{printerName}] #{jobNo} 已自动补全 PJL 结束标记 (+{finalPayload.len - payload.len} 字节)"
   let (ok, written, err, detail) = sendRawToPrinter(
-    printerName, addr finalPayload[0], finalPayload.len, &"RawPassthrough-{jobNo}", route.direct)
+    printerName, addr finalPayload[0], finalPayload.len, &"RawPassthrough-{jobNo}", useDirect)
   if detail.len > 0:
     logLine &"[{printerName}] #{jobNo} {detail}"
   if ok:
@@ -98,8 +135,10 @@ proc requestStopServer*() =
 proc logListenStart(route: PrinterRoute) =
   let printerName = route.printer
   let port = route.port
-  logLine &"RAW 打印透传 | 打印机=\"{printerName}\" | 监听=0.0.0.0:{port}" &
-    (if route.direct: " | 模式=TCP9100直连" else: " | 模式=假脱机(未出纸自动TCP回退)")
+  let vendor = detectVendor(printerName)
+  let direct = route.direct or preferDirectTcp(vendor)
+  logLine &"RAW 打印透传 | 打印机=\"{printerName}\" | 厂商={vendorLabel(vendor)} | 监听=0.0.0.0:{port}" &
+    (if direct: " | 模式=TCP9100直连优先" else: " | 模式=假脱机/图片驱动")
 
 proc openListenSocket(route: PrinterRoute): net.Socket =
   let printerName = route.printer
@@ -162,10 +201,12 @@ proc printServerBanner*(routes: seq[PrinterRoute]) =
   echo ""
   styledEcho styleBright, fgCyan, "========== RAW 打印透传服务 =========="
   echo &"转发路由   : {routes.len} 条"
+  echo "协议       : TCP RAW；按名称识别联想/理光自动分流"
   for i, r in routes:
-    let mode = if r.direct: "TCP9100直连" else: "假脱机+自动回退"
-    echo &"  {i + 1}. {r.printer}  ->  0.0.0.0:{r.port}  ({mode})"
-  echo "协议       : TCP RAW（客户端关闭连接即结束一单作业）"
+    let v = detectVendor(r.printer)
+    let mode = if r.direct or preferDirectTcp(v): "TCP9100优先" else: "假脱机/图片"
+    echo &"  {i + 1}. [{vendorLabel(v)}] {r.printer} -> 0.0.0.0:{r.port} ({mode})"
+    echo &"       {describeVendorStrategy(v)}"
   echo "按 Ctrl+C 停止服务"
   echo "======================================"
   echo ""

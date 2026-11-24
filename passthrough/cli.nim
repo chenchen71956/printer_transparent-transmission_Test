@@ -1,7 +1,7 @@
 ## 命令行入口逻辑
 import std/[strutils, strformat, os]
 import winim
-import ./[constants, types, printers, tcpserver, winservice, rawprint]
+import ./[constants, types, printers, tcpserver, winservice, rawprint, vendor]
 
 proc printUsage*() =
   echo """
@@ -11,7 +11,7 @@ proc printUsage*() =
   list_printers.exe install         选打印机/端口后安装为开机自启服务并启动
   list_printers.exe install "打印机名" [端口]
   list_printers.exe remove          停止并删除服务
-  list_printers.exe testprint "打印机名"  向打印机 TCP 9100 发送 PCL 测试页
+  list_printers.exe testprint "打印机名"  按厂商测试（联想PCL / 理光提示用FHDDST）
   list_printers.exe --service       （SCM 内部使用）
 
 多打印机: 交互模式下可连续添加多台打印机，每台绑定独立 TCP 端口。
@@ -54,8 +54,14 @@ proc run*() =
         echo "用法: list_printers.exe testprint \"打印机名\""
         quit(1)
       let name = paramStr(2)
-      let host = getPrinterTcpHost(name)
+      let vendor = detectVendor(name)
       echo &"打印机: {name}"
+      echo &"识别厂商: {vendorLabel(vendor)}"
+      echo &"策略: {describeVendorStrategy(vendor)}"
+      if vendor == pvRicoh:
+        echo "理光请用 PDA 开启「理光 DDST 协议」发送 FHDDST 帧验证，不再发送写死的 PCL 测试页。"
+        quit(0)
+      let host = getPrinterTcpHost(name)
       let addrStr = if host.len > 0: host & ":9100" else: "无法解析"
       echo &"TCP 地址: {addrStr}"
       let (ok, detail) = sendTestPageToPrinter(name)

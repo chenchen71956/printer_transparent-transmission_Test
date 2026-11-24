@@ -1,7 +1,7 @@
 ## 打印机枚举、属性显示、交互选择
 import std/[strutils, strformat, terminal]
 import winim
-import ./[types, constants, rawprint]
+import ./[types, constants, rawprint, vendor]
 
 proc wideToString(p: LPWSTR): string =
   if p == nil: return ""
@@ -131,6 +131,9 @@ proc printPrinterProperties*(printerName: string) =
   echo &"状态          : {statusText(info.Status)} (0x{info.Status.toHex(8)})"
   echo &"作业数        : {info.cJobs}"
   echo &"平均 PPM      : {info.AveragePPM}"
+  let vendor = detectVendor(printerName)
+  echo &"识别厂商      : {vendorLabel(vendor)}"
+  echo &"分流策略      : {describeVendorStrategy(vendor)}"
   let passType = getPassthroughDatatypeForPrinter(printerName)
   echo &"透传数据类型  : {passType}"
   let tcpHost = getPrinterTcpHost(printerName)
@@ -138,6 +141,10 @@ proc printPrinterProperties*(printerName: string) =
     echo &"TCP 直连地址  : {tcpHost}:{DefaultPrinterTcpPort}"
   else:
     echo "TCP 直连地址  : 无法解析（请使用标准 TCP/IP 端口 IP_xxx.xxx.xxx.xxx）"
+  if vendor == pvRicoh:
+    echo "  (理光：PDA 开「理光 DDST 协议」发 FHDDST，经 DDST 驱动出纸)"
+  elif vendor == pvLenovo:
+    echo "  (联想：PDA 关「理光 DDST」发 FHLEN1；非图片可走 RAW/PCL)"
   if passType == "XPS_PASS":
     echo "  (V4/XPS 驱动：若 RAW 指令无输出，请改用 Generic/Text Only 或 TCP 9100 端口)"
   echo "================================"
@@ -186,7 +193,9 @@ proc printRoutesSummary*(routes: seq[PrinterRoute]) =
   echo ""
   styledEcho styleBright, "当前转发路由:"
   for i, r in routes:
-    echo &"  {i+1}. {r.printer}  ->  端口 {r.port}"
+    let v = detectVendor(r.printer)
+    let mode = if r.direct or preferDirectTcp(v): "RAW直连优先" else: "假脱机/图片"
+    echo &"  {i+1}. [{vendorLabel(v)}] {r.printer}  ->  端口 {r.port}  ({mode})"
   echo ""
 
 proc promptYesNo*(prompt: string; defaultYes = false): int =
@@ -262,8 +271,13 @@ proc choosePrintersAndPorts*(defaultPort: int = DefaultListenPort): AppConfig =
               break
           if portUsed:
             continue
-          result.routes.add PrinterRoute(printer: chosen, port: port)
-          styledEcho styleBright, fgGreen, &"已添加转发: {chosen} -> 端口 {port}"
+          let vendor = detectVendor(chosen)
+          let direct = preferDirectTcp(vendor)
+          result.routes.add PrinterRoute(printer: chosen, port: port, direct: direct)
+          styledEcho styleBright, fgGreen,
+            &"已添加转发: [{vendorLabel(vendor)}] {chosen} -> 端口 {port}" &
+            (if direct: " (联想→TCP9100优先)" else: "")
+          echo describeVendorStrategy(vendor)
           printRoutesSummary(result.routes)
           added = true
           break
